@@ -48,7 +48,7 @@ Wire protocol (TCP, both ways): frames [type u8][len u8][payload len bytes]
       4 DISC (cause = GSM 04.08 cause: 16 normal, 17 busy, 18 no answer, 41 peer gone)
       One call per phone. A phone alone with the relay: it answers itself (ALERT, CONNECT after 2 s).
 """
-import json, os, socket, struct, sys, time, select, argparse, binascii
+import json, os, socket, struct, sys, time, select, argparse, binascii, threading
 
 CC_SETUP, CC_ALERT, CC_CONNECT, CC_DISC = 1, 2, 3, 4
 CALLBACK_NUMBER = '100'   # the network hangs up and calls the phone back 5 s later (caller "100")
@@ -257,16 +257,33 @@ def coins(n):
     return '{:,}'.format(n).replace(',', ' ') + ' ' + COIN
 
 
+def save_json(path, data):
+    """data -> path, whole or not at all (a crash leaves the old file)"""
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(data, f, indent=0, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 class Wallet:
-    """balances by IMSI (the number may move to the next free one), kept in balances.json"""
+    """balances by IMSI (the number may move to the next free one), kept in balances.json.
+    A charge marks it dirty; the main loop saves at most once a second (flush), so a stream of
+    charges does not rewrite the file for each one"""
     def __init__(self, path=WALLET_FILE):
         self.path = path
         self.b = {}
+        self.dirty = False
+        self.saved = 0.0
         try:
             with open(path) as f:
                 self.b = {str(k): int(v) for k, v in json.load(f).items()}
-        except (OSError, ValueError, AttributeError):
+        except FileNotFoundError:
             pass
+        except (OSError, ValueError, AttributeError) as e:
+            # starting empty would make the next save reset every balance for good
+            sys.exit('balances file %s cannot be read (%s): repair or move it' % (path, e))
 
     @staticmethod
     def key(p):
@@ -285,21 +302,93 @@ class Wallet:
             log('balance %s: %s, %s refused (costs %d)' % (p.number, coins(have), what, n))
             return False
         self.b[self.key(p)] = have - n
-        self.save()
+        self.dirty = True
         return True
 
     def add(self, p, n):
         self.b[self.key(p)] = self.balance(p) + n
-        self.save()
+        self.dirty = True
 
-    def save(self):
+    def flush(self, force=False):
+        if not self.dirty or (not force and time.time() - self.saved < 1):
+            return
+        self.saved = time.time()
         try:
-            tmp = self.path + '.tmp'
-            with open(tmp, 'w') as f:
-                json.dump(self.b, f, indent=0, sort_keys=True)
-            os.replace(tmp, self.path)
+            save_json(self.path, self.b)
+            self.dirty = False
         except OSError as e:
             log('balances not saved: %s' % e)
+
+
+NUMBERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'numbers.json')
+NUMBER_KEEP_S = 30 * 86400     # a phone away this long gives its number up
+NUMBERS_MAX = 5000             # IMSIs remembered (the oldest seen go first)
+
+
+class Numbers:
+    """IMSI -> its number, kept in numbers.json: a number stays its phone's while the phone is away,
+    so another IMSI with the same last digits does not get its SMS and calls"""
+    def __init__(self, path=NUMBERS_FILE):
+        self.path = path
+        self.m = {}               # imsi -> [number, time last seen]
+        self.dirty = False
+        self.saved = 0.0
+        try:
+            with open(path) as f:
+                self.m = {str(k): [str(v[0]), float(v[1])] for k, v in json.load(f).items()}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, IndexError, AttributeError) as e:
+            log('numbers file %s cannot be read (%s): numbers are given afresh' % (path, e))
+
+    def assign(self, imsi, base, online):
+        """the number of a phone saying hello: its own if it had one and nobody online holds it, else the first
+        from base on that neither an online phone nor another phone's reservation holds"""
+        now = time.time()
+        for k in [k for k, v in self.m.items() if now - v[1] > NUMBER_KEEP_S]:
+            del self.m[k]
+        held = {v[0] for k, v in self.m.items() if k != imsi}
+        own = self.m.get(imsi)
+        n = own[0] if own and own[0] not in online else base
+        step = lambda x: '%0*d' % (NUMBER_DIGITS, (int(x) + 1) % 10 ** NUMBER_DIGITS)
+        for _ in range(10 ** NUMBER_DIGITS):
+            if n not in online and n not in held:
+                break
+            n = step(n)
+        else:                                       # every number reserved: only the online ones count
+            n = base
+            while n in online:
+                n = step(n)
+        self.m[imsi] = [n, now]
+        if len(self.m) > NUMBERS_MAX:
+            for k, _ in sorted(self.m.items(), key=lambda kv: kv[1][1])[:len(self.m) - NUMBERS_MAX]:
+                del self.m[k]
+        self.dirty = True
+        return n
+
+    def seen(self, imsi):
+        if imsi in self.m:
+            self.m[imsi][1] = time.time()
+            self.dirty = True
+
+    def flush(self, force=False):
+        if not self.dirty or (not force and time.time() - self.saved < 1):
+            return
+        self.saved = time.time()
+        try:
+            save_json(self.path, self.m)
+            self.dirty = False
+        except OSError as e:
+            log('numbers not saved: %s' % e)
+
+
+NUMBERS = []
+
+
+def numbers():
+    if not NUMBERS:
+        NUMBERS.append(Numbers())
+    return NUMBERS[0]
 
 
 WALLET = []
@@ -347,12 +436,20 @@ _logf = None
 LOG_MAX = 20 * 1024 * 1024   # bytes of relay.log; then it becomes relay.log.1
 
 
+_log_lock = threading.Lock()   # the picture server's thread logs too
+
+
 def log(*a):
-    global _logf
     line = ' '.join([time.strftime('%H:%M:%S')] + [str(x) for x in a])
     # text from the network (SMS, numbers, USSD) must not reach the terminal as control codes (escape sequences)
     line = ''.join(c if c >= ' ' and not ('\x7f' <= c <= '\x9f') else '?' for c in line)
-    print(line, flush=True)
+    with _log_lock:
+        print(line, flush=True)
+        _log_file(line)
+
+
+def _log_file(line):
+    global _logf
     try:
         if _logf is not None and _logf.tell() > LOG_MAX:      # the disk must not fill up: keep one old log
             _logf.close()
@@ -633,12 +730,16 @@ class Router:
     def add(self, p):
         if p not in self.phones:
             self.phones.append(p)
-        for q in [q for q in self.phones if q is not p and q.number == p.number and q.same_imsi_replaces(p)]:
+        # by IMSI alone: the old link may hold a number other than the IMSI's tail
+        for q in [q for q in self.phones if q is not p and q.same_imsi_replaces(p)]:
             log('phone', q.name, 'replaced by', p.name, '(same IMSI, reconnected)')
             self.move_call(q, p)
             q.drop()
             self.remove(q)
-        while p.number and any(q is not p and q.number == p.number for q in self.phones):
+        online = {q.number for q in self.phones if q is not p and q.number}
+        if p.number and getattr(p, 'imsi', None) and isinstance(p, TcpPhone):
+            p.number = numbers().assign(p.imsi, p.number, online)
+        while p.number and p.number in online:
             # same IMSI tail (emulators share one flash image = one IMEI): next free number
             p.number = ('%0*d' % (NUMBER_DIGITS, (int(p.number) + 1) % 10 ** NUMBER_DIGITS))
         log('phone', p.name, 'number', p.number)
@@ -666,6 +767,8 @@ class Router:
         if p in self.phones:
             self.phones.remove(p)
             log('phone gone', p.name)
+            if isinstance(p, TcpPhone) and p.imsi:
+                numbers().seen(p.imsi)
         q = self.peer.pop(p, None)
         self.timers = [t for t in self.timers if t[1] is not p]
         self.end_media(p)
@@ -890,6 +993,8 @@ class Router:
             q.cc(CC_DISC, cause)
 
     def tick(self):
+        wallet().flush()
+        numbers().flush()
         now = time.time()
         for t in [t for t in self.later if t[0] <= now]:
             self.later.remove(t)
@@ -1003,10 +1108,8 @@ def console(r, line):
         if p is None or p not in r.peer:
             log('no call on', a[1])
         else:
-            q = r.peer.pop(p)
-            r.peer.pop(q, None)
-            r.timers = [t for t in r.timers if t[1] is not p]
             log('hangup', p.number)
+            r.end(p, 16)                 # the other phone hears it too; sound, echo, recording and bill end
             p.cc(CC_DISC, 16)
     else:
         log('commands: call <phone> [from] | play <phone> [file] | stop <phone> | hangup <phone> | list')
@@ -1365,6 +1468,13 @@ class TcpPhone:
     def frame(self, typ, p):
             if typ == 'H':
                 imsi = imsi_digits(p)
+                if self.imsi is not None:
+                    # one IMSI per connection: a link that changes it would mint numbers and balances
+                    if imsi != self.imsi:
+                        self.kill = 'IMSI changed on the link'
+                    else:
+                        self.send('N', (self.number or '').encode())
+                    return
                 self.imsi = imsi
                 self.number = number_of(imsi)
                 log('hello', self.name, 'IMSI', imsi)
@@ -1701,6 +1811,8 @@ if __name__ == '__main__':
     ap.add_argument('--allow', help='comma separated addresses / networks that may connect (e.g. 203.0.113.7,10.0.0.0/8); '
                     'default: anyone')
     ap.add_argument('--balances', default=WALLET_FILE, help='file of the phones\' %s balances (default %%(default)s)' % COIN)
+    ap.add_argument('--numbers', default=NUMBERS_FILE, help='file of the numbers kept for phones that are away '
+                    '(default %(default)s)')
     ap.add_argument('--record', action='store_true', help='save each call (the phone\'s speech) as calls/<number>-<time>.wav')
     ap.add_argument('--junk', action='store_true', help="load test: send 50 'X' frames/s (ignored by the phone) while no sound plays")
     ap.add_argument('--gdb', help='comma separated host:port of qemu gdb stubs (emulator test)')
@@ -1717,6 +1829,7 @@ if __name__ == '__main__':
     TALK[:] = SOUND if a.play else VOICE
     RECORD[0] = a.record
     WALLET[:] = [Wallet(a.balances)]
+    NUMBERS[:] = [Numbers(a.numbers)]
     if a.allow:
         import ipaddress
         ALLOW[:] = [ipaddress.ip_network(x.strip(), strict=False) for x in a.allow.split(',') if x.strip()]
@@ -1734,4 +1847,8 @@ if __name__ == '__main__':
     port = a.port if (a.port_given or not a.gdb) else None
     if not a.gdb:
         http_serve(int(PIC_HOST.split(':')[1]))
-    main(port, a.gdb.split(',') if a.gdb else [])
+    try:
+        main(port, a.gdb.split(',') if a.gdb else [])
+    finally:
+        wallet().flush(force=True)
+        numbers().flush(force=True)
