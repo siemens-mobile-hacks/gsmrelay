@@ -17,6 +17,10 @@ Modes:
                                          over their gdb stubs (bridge emulated here); "=N" gives it number N
   relay.py --port 4725 --gdb 127.0.0.1:1241=9000
                                          both: a real phone over bt-pan and an emulator (number 9000) together
+  relay.py --port 0 --ws-port 4726 --ws-origins https://emu.example.org --trusted-proxies 2
+                                         the web emulator's pages directly, no serve.mjs: a WebSocket at
+                                         /gsmrelay (one binary stream of the frames below), and a plain GET of it
+                                         answers {"relay": true}, which the page asks first; behind nginx
 
 Sound (stage 5b): number 300 (--pc-number) = the echo test bot: greeting (--prompt file, else espeak-ng, else a
 chime) + beep, records 6 s of what you say, plays it back, again until you hang up; also a phone alone with the
@@ -78,12 +82,25 @@ SP_PREFILL = 25           # frames sent ahead (the cell starts after 16; its rin
 SP_BATCH = 25             # TCP phones get speech in batches of 25 frames (0.5 s): BT reception during a call
 OUT_SPEECH_MAX = SP_BATCH + 15   # speech frames waiting for a TCP phone that does not read (older dropped)
 OUT_MAX = 64 * 1024        # bytes waiting for a TCP phone: more = it is gone (dropped)
-MAX_PHONES = 64            # TCP connections at once (select() cannot go past ~1000 descriptors)
-MAX_PER_IP = 8             # TCP connections from one address
-ALLOW = []                 # --allow: ip_network list; empty = everyone may connect
-RATE = {'S': (20, 60), 'C': (20, 60), 'Q': (20, 60), 'H': (10, 60), 'T': (3000, 60),   # frame type: at most n per
-        'connect': (30, 60)}   # s seconds per connection; 'connect' = new connections per address
+MAX_PHONES = 64            # --max-phones: TCP and WebSocket phones at once (an open emulator tab is one, idle or not)
+MAX_PHONES_CAP = 900       # select() cannot watch descriptors past 1024
+MAX_PER_IP = 8             # --per-ip: phones from one address
+ALLOW = []                 # --allow: ip_network list for the TCP port; empty = everyone may connect
+# frame type: at most n per s seconds per connection (a token bucket: n at once, then n/s a second);
+# 'connect' = new connections per address. A frame type without an entry has the '*' one, so ignored types
+# cannot flood either. 'U' is 50 a second in a call, twice that is allowed (an emulator catching up)
+RATE = {'S': (20, 60), 'C': (20, 60), 'Q': (20, 60), 'H': (10, 60), 'T': (3000, 60),
+        'U': (6000, 60), 'P': (20, 60), 'R': (300, 60), '*': (300, 60),
+        'connect': (30, 60),
+        'ws': (15000, 60), 'ping': (60, 60)}   # WebSocket messages and pings per connection
 # 127.0.0.1 (serve.mjs: every browser tab of the web emulator) is exempt from the per-address limits
+WS_PATH = '/gsmrelay'      # the page asks <its directory>/gsmrelay; nginx passes the path as is
+WS_ORIGINS = []            # --ws-origins: the pages' origins that may connect; empty = the host the request names
+TRUSTED_PROXIES = [0]      # --trusted-proxies: proxies in front that each append to X-Forwarded-For
+WS_MSG_MAX = 64 * 1024     # a page sends a few hundred bytes at a time
+WS_HEAD_MAX = 8192         # request head
+WS_HS_MAX = 64             # handshakes under way at once
+WS_HS_TIMEOUT = 10         # seconds for the request head
 OUT_STUCK = 30             # seconds a TCP phone may take no bytes at all while some wait: then dropped
 FWD_MAX = 2 * SP_BATCH     # phone -> phone speech: frames kept for a TCP phone at most (older ones dropped)
 SP_BATCH_AHEAD = 15       # makes the phone's speech worse (PHONE 2026-11-22); ring fill swings ~15..40+ of 64
@@ -450,6 +467,8 @@ def log(*a):
 
 def _log_file(line):
     global _logf
+    if not LOG_FILE:
+        return
     try:
         if _logf is not None and _logf.tell() > LOG_MAX:      # the disk must not fill up: keep one old log
             _logf.close()
@@ -1321,20 +1340,19 @@ _RATE_LOG = {}
 
 
 def rate_ok(key, typ):
-    """at most RATE[typ] events of that type per key (a connection or an address): flood protection"""
-    lim = RATE.get(typ)
-    if not lim:
-        return True
+    """at most RATE[typ] events of that type per key (a connection or an address): flood protection.
+    A token bucket per (key, type), so a check costs the same at 'U' frames' 50 a second as at 'H''s few"""
+    n, s = RATE.get(typ) or RATE['*']
     now = time.time()
-    if len(_RATE_LOG) > 4096:                       # forget old addresses
-        for k in [k for k, v in _RATE_LOG.items() if not v or now - v[-1] > 300]:
+    if len(_RATE_LOG) > 4096:                       # forget old keys: their buckets are full again by now
+        for k in [k for k, v in _RATE_LOG.items() if now - v[1] > 300]:
             del _RATE_LOG[k]
-    q = [t for t in _RATE_LOG.get((key, typ), []) if now - t < lim[1]]
-    if len(q) >= lim[0]:
-        _RATE_LOG[(key, typ)] = q
+    b = _RATE_LOG.get((key, typ))
+    tokens = n if b is None else min(n, b[0] + (now - b[1]) * n / s)
+    if tokens < 1:
+        _RATE_LOG[(key, typ)] = [tokens, now]
         return False
-    q.append(now)
-    _RATE_LOG[(key, typ)] = q
+    _RATE_LOG[(key, typ)] = [tokens - 1, now]
     return True
 
 
@@ -1496,19 +1514,223 @@ class TcpPhone:
                 self.send('q', ussd_answer(self, p))
 
 
+# ---------------- WebSocket mode (the web emulator's pages, behind nginx) ----------------
+# The page's chardev bytes are the TCP protocol above, carried in binary WebSocket messages (RFC 6455; no
+# extensions, no subprotocol). Message boundaries mean nothing: both ends reassemble frames themselves.
+
+def ws_frame(op, data):
+    n = len(data)
+    head = (bytes([0x80 | op, n]) if n < 126 else bytes([0x80 | op, 126]) + n.to_bytes(2, 'big') if n < 65536
+            else bytes([0x80 | op, 127]) + n.to_bytes(8, 'big'))
+    return head + data
+
+
+def ws_unmask(data, mask):
+    n = len(data)
+    if not n:
+        return data
+    m = (mask * (n // 4 + 1))[:n]
+    return (int.from_bytes(data, 'big') ^ int.from_bytes(m, 'big')).to_bytes(n, 'big')
+
+
+def http_head(buf):
+    """request head -> (method, path, {lower-case header: value}); repeated headers joined with ', '"""
+    lines = buf.decode('latin1').split('\r\n')
+    method, target, _ = (lines[0].split(' ') + ['', '', ''])[:3]
+    h = {}
+    for line in lines[1:]:
+        k, sep, v = line.partition(':')
+        if sep:
+            k = k.strip().lower()
+            h[k] = h[k] + ', ' + v.strip() if k in h else v.strip()
+    return method, target.split('?')[0], h
+
+
+def origin_ok(h):
+    """--ws-origins as given, else the page's own host: the Host (or X-Forwarded-Host) the request was sent to,
+    a missing port being the origin scheme's default (as serve.mjs's sameOrigin)"""
+    import re
+    from urllib.parse import urlsplit
+    o = h.get('origin', '')
+    if WS_ORIGINS:
+        return o in WS_ORIGINS
+    try:
+        u = urlsplit(o)
+        default = '443' if u.scheme == 'https' else '80'
+        port = str(u.port or default)
+    except ValueError:
+        return False
+    if u.scheme not in ('http', 'https') or not u.hostname:
+        return False
+    for host in [h.get('host', '')] + h.get('x-forwarded-host', '').split(','):
+        m = re.match(r'^(\[[^\]]+\]|[^:]+)(?::(\d+))?$', host.strip().lower())
+        if m and m.group(1).strip('[]') == u.hostname and (m.group(2) or default) == port:
+            return True
+    return False
+
+
+def client_ip(h, peer):
+    """the address TRUSTED_PROXIES hops back in X-Forwarded-For, the peer being the last hop (as gprs-gw)"""
+    import ipaddress
+    chain = [x.strip() for x in h.get('x-forwarded-for', '').split(',') if x.strip()] + [peer]
+    ip = chain[len(chain) - 1 - TRUSTED_PROXIES[0]] if len(chain) > TRUSTED_PROXIES[0] else chain[0]
+    ip = ip[7:] if ip.startswith('::ffff:') else ip
+    return str(ipaddress.ip_address(ip))      # ValueError: not an address (a forged header)
+
+
+class WsPhone(TcpPhone):
+    """a page of the web emulator: TcpPhone with the bytes wrapped in WebSocket messages"""
+
+    def __init__(self, router, sock, addr, ip):
+        super().__init__(router, sock, addr)
+        self.ip = ip
+        self.name = 'ws:%s/%d' % (ip, self.serial[1])
+        self.wsbuf = b''
+
+    def queue(self, data, speech):
+        super().queue(ws_frame(2, data), speech)
+
+    def feed(self, data):
+        self.wsbuf += data
+        b = self.wsbuf
+        while len(b) >= 2 and not self.kill:
+            op, masked, n, at = b[0] & 15, b[1] & 128, b[1] & 127, 2
+            if n == 126:
+                if len(b) < 4:
+                    break
+                n, at = int.from_bytes(b[2:4], 'big'), 4
+            elif n == 127:
+                if len(b) < 10:
+                    break
+                n, at = int.from_bytes(b[2:10], 'big'), 10
+            if not masked or n > WS_MSG_MAX:
+                self.kill = 'not a page\'s WebSocket message (unmasked or %d bytes)' % n
+                break
+            if len(b) < at + 4 + n:
+                break
+            p = ws_unmask(b[at + 4:at + 4 + n], b[at:at + 4])
+            b = b[at + 4 + n:]
+            if not rate_ok(self.serial, 'ws'):
+                self.kill = 'too many WebSocket messages'
+            elif op in (0, 2):
+                TcpPhone.feed(self, p)
+            elif op == 8:
+                TcpPhone.queue(self, ws_frame(8, p[:2]), False)
+                self.flush()
+                self.kill = 'closed by the page'
+            elif op == 9:
+                if rate_ok(self.serial, 'ping'):
+                    TcpPhone.queue(self, ws_frame(10, p), False)
+                self.last = time.time()
+            elif op == 10:
+                self.last = time.time()
+            else:
+                self.kill = 'WebSocket opcode %d' % op
+        self.wsbuf = b
+
+
+class WsHandshake:
+    """a connection to the WebSocket port until its request head is in: becomes a WsPhone, or is answered and
+    closed (the page's plain GET, refusals)"""
+
+    def __init__(self, sock, addr):
+        self.s, self.addr, self.buf, self.born = sock, addr, b'', time.time()
+
+    def reply(self, status, body=b'', ctype='text/plain'):
+        try:
+            self.s.send(('HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n'
+                         % (status, ctype, len(body))).encode() + body)
+        except OSError:
+            pass
+        self.s.close()
+
+    def feed(self, r, phones):
+        """more of the head; True when this connection is done here (closed, or now in phones)"""
+        try:
+            d = self.s.recv(4096)
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            d = b''
+        if not d:
+            self.s.close()
+            return True
+        self.buf += d
+        end = self.buf.find(b'\r\n\r\n')
+        if end < 0:
+            if len(self.buf) > WS_HEAD_MAX:
+                self.reply('431 Request Header Fields Too Large')
+                return True
+            return False
+        method, path, h = http_head(self.buf[:end])
+        rest = self.buf[end + 4:]
+        if path != WS_PATH and not path.endswith(WS_PATH):
+            self.reply('404 Not Found')
+        elif method not in ('GET', 'HEAD'):
+            self.reply('405 Method Not Allowed')
+        elif h.get('upgrade', '').lower() != 'websocket':
+            self.reply('200 OK', b'{"relay": true}', 'application/json')     # the page's "is there a relay?"
+        else:
+            self.upgrade(r, phones, h, rest)
+        return True
+
+    def upgrade(self, r, phones, h, rest):
+        import base64, hashlib
+        key = h.get('sec-websocket-key', '')
+        if h.get('sec-websocket-version') != '13' or not key:
+            return self.reply('400 Bad Request')
+        if not origin_ok(h):
+            if rate_ok(('refused', self.addr[0]), 'H'):
+                log('ws refused', self.addr, 'origin', repr(h.get('origin')))
+            return self.reply('403 Forbidden')
+        try:
+            ip = client_ip(h, self.addr[0])
+        except ValueError:
+            return self.reply('400 Bad Request')
+        local = ip in ('127.0.0.1', '::1')
+        why = ('too many phones' if len(phones) >= MAX_PHONES else
+               'too many phones from the address' if not local and
+               sum(1 for q in phones.values() if q.ip == ip) >= MAX_PER_IP else
+               'connecting too often' if not local and not rate_ok(ip, 'connect') else None)
+        if why:
+            if rate_ok(('refused', ip), 'H'):
+                log('ws refused', ip, why)
+            return self.reply('503 Service Unavailable', why.encode())
+        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        p = WsPhone(r, self.s, self.addr, ip)
+        accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest())
+        TcpPhone.queue(p, b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                       b'Sec-WebSocket-Accept: ' + accept + b'\r\n\r\n', False)
+        phones[self.s] = p
+        log('connect', p.name)
+        if rest:
+            p.feed(rest)
+
+
 ROUTER = []
 
 
-def main(port, gdb_targets):
+def listener(host, port):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((host, port))
+    s.listen(64)
+    return s
+
+
+def main(port, gdb_targets, ws=None):
     r = Router()
     ROUTER[:] = [r]
     ls = None
     if port:
-        ls = socket.socket()
-        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        ls.bind(('0.0.0.0', port))
-        ls.listen(8)
+        ls = listener('0.0.0.0', port)
         log('listening on', port)
+    wls = None
+    hs = {}                             # WebSocket port: connections whose request head is not in yet
+    if ws:
+        wls = listener(*ws)
+        log('WebSocket on %s:%d%s, origins %s, trusted proxies %d' % (
+            ws[0], ws[1], WS_PATH, ', '.join(WS_ORIGINS) or 'the host each request names', TRUSTED_PROXIES[0]))
     gdbs = []
     for t in gdb_targets:
         hp, _, num = t.partition('=')
@@ -1529,12 +1751,27 @@ def main(port, gdb_targets):
             if p.dead:
                 del phones[s_]
         wr = [s_ for s_, p in phones.items() if p.out and not p.dead]
-        rd, wd, _ = select.select(([ls] if ls else []) + list(phones) + stdin, wr, [], 0.1)
+        rd, wd, _ = select.select([x for x in (ls, wls) if x] + list(phones) + list(hs) + stdin, wr, [], 0.1)
         for s_ in wd:
             p = phones.get(s_)
             if p is not None:
                 p.flush()
         for s_ in rd:
+            if s_ is wls:
+                try:
+                    c, a = wls.accept()
+                except OSError:
+                    continue
+                if len(hs) >= WS_HS_MAX:
+                    c.close()
+                    continue
+                c.setblocking(False)
+                hs[c] = WsHandshake(c, a)
+                continue
+            if s_ in hs:
+                if hs[s_].feed(r, phones):
+                    del hs[s_]
+                continue
             if s_ is ls:
                 try:
                     c, a = ls.accept()
@@ -1594,6 +1831,9 @@ def main(port, gdb_targets):
                 r.remove(p)
                 s_.close()
                 del phones[s_]
+        for s_ in [s_ for s_, h in hs.items() if time.time() - h.born > WS_HS_TIMEOUT]:
+            s_.close()
+            del hs[s_]
         if gdbs and time.time() - last_gdb >= 0.5:
             last_gdb = time.time()
             for p in gdbs:
@@ -1816,7 +2056,27 @@ if __name__ == '__main__':
     ap.add_argument('--record', action='store_true', help='save each call (the phone\'s speech) as calls/<number>-<time>.wav')
     ap.add_argument('--junk', action='store_true', help="load test: send 50 'X' frames/s (ignored by the phone) while no sound plays")
     ap.add_argument('--gdb', help='comma separated host:port of qemu gdb stubs (emulator test)')
+    ap.add_argument('--ws-port', metavar='[HOST:]PORT',
+                    help='WebSocket for the web emulator\'s pages at %s (default host 0.0.0.0); off by default' % WS_PATH)
+    ap.add_argument('--ws-origins', default='', help='comma separated page origins that may use the WebSocket '
+                    '(e.g. https://emu.example.org); default: the host the request was sent to')
+    ap.add_argument('--trusted-proxies', type=int, default=0, help='proxies in front of the WebSocket that each '
+                    'append to X-Forwarded-For (nginx-proxy front + pmb887x-web: 2); the client is that many hops '
+                    'back. Too low: every page counts as the proxy\'s address (--per-ip); too high: forged addresses')
+    ap.add_argument('--max-phones', type=int, default=MAX_PHONES, help='phones connected at once, TCP and '
+                    'WebSocket (default %%(default)s, at most %d)' % MAX_PHONES_CAP)
+    ap.add_argument('--per-ip', type=int, default=MAX_PER_IP, help='phones from one address (default %(default)s)')
+    ap.add_argument('--log', default=LOG_FILE, help='copy of the console log, "" for none (default %(default)s)')
     a = ap.parse_args()
+    if not 1 <= a.max_phones <= MAX_PHONES_CAP:
+        ap.error('--max-phones must be 1..%d' % MAX_PHONES_CAP)
+    MAX_PHONES, MAX_PER_IP, LOG_FILE = a.max_phones, a.per_ip, a.log
+    WS_ORIGINS[:] = [o.strip().rstrip('/') for o in a.ws_origins.split(',') if o.strip()]
+    TRUSTED_PROXIES[0] = max(0, a.trusted_proxies)
+    ws = None
+    if a.ws_port:
+        h, _, p = a.ws_port.rpartition(':')
+        ws = (h.strip('[]') or '0.0.0.0', int(p))
     PC_NUMBER, MUSIC_NUMBER = a.pc_number, a.music_number
     SOUND[:] = load_sound(a.play)
     PROMPT[:] = LEAD + load_prompt(a.prompt)
@@ -1847,8 +2107,11 @@ if __name__ == '__main__':
     port = a.port if (a.port_given or not a.gdb) else None
     if not a.gdb:
         http_serve(int(PIC_HOST.split(':')[1]))
+    import signal
+    # docker stop: SIGTERM ends the loop like ^C, so the finally below still writes balances and numbers
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
-        main(port, a.gdb.split(',') if a.gdb else [])
+        main(port, a.gdb.split(',') if a.gdb else [], ws)
     finally:
         wallet().flush(force=True)
         numbers().flush(force=True)
