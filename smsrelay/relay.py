@@ -51,6 +51,15 @@ Wire protocol (TCP, both ways): frames [type u8][len u8][payload len bytes]
       ev 1 SETUP (phone -> relay: called number; relay -> phone: calling number), 2 ALERT, 3 CONNECT,
       4 DISC (cause = GSM 04.08 cause: 16 normal, 17 busy, 18 no answer, 41 peer gone)
       One call per phone. A phone alone with the relay: it answers itself (ALERT, CONNECT after 2 s).
+  'O' phone -> relay: presence, [flags][nickname UTF-8], flags bit 0 = show my number in the other phones'
+      Online now lists. The web emulator's page adds it to its cell's stream (between the cell's frames) when the
+      link opens and on every change. The nickname is optional: characters outside the S75 Medium font
+      (NICK_CPS) are dropped, then at most 16 are kept. A link that never sends one is counted, not listed.
+  'o' relay -> phone: Online now, only to a link that sent 'O': [part][parts][others u16 BE][entries], the
+      entries [number len][number ASCII][nick len][nick UTF-8] of the other phones that show their number
+      (ascending, at most ONLINE_MAX) split over `parts` frames sent back to back; others = every other phone
+      connected, shown or not. Sent after the first 'O' and whenever this link's list changes, changes within
+      ONLINE_DELAY going out together.
 """
 import json, os, socket, struct, sys, time, select, argparse, binascii, threading
 
@@ -90,7 +99,7 @@ ALLOW = []                 # --allow: ip_network list for the TCP port; empty = 
 # 'connect' = new connections per address. A frame type without an entry has the '*' one, so ignored types
 # cannot flood either. 'U' is 50 a second in a call, twice that is allowed (an emulator catching up)
 RATE = {'S': (20, 60), 'C': (20, 60), 'Q': (20, 60), 'H': (10, 60), 'T': (3000, 60),
-        'U': (6000, 60), 'P': (20, 60), 'R': (300, 60), '*': (300, 60),
+        'U': (6000, 60), 'P': (20, 60), 'R': (300, 60), 'O': (30, 60), '*': (300, 60),
         'connect': (30, 60),
         'ws': (15000, 60), 'ping': (60, 60)}   # WebSocket messages and pings per connection
 # 127.0.0.1 (serve.mjs: every browser tab of the web emulator) is exempt from the per-address limits
@@ -104,6 +113,33 @@ WS_HS_TIMEOUT = 10         # seconds for the request head
 OUT_STUCK = 30             # seconds a TCP phone may take no bytes at all while some wait: then dropped
 FWD_MAX = 2 * SP_BATCH     # phone -> phone speech: frames kept for a TCP phone at most (older ones dropped)
 SP_BATCH_AHEAD = 15       # makes the phone's speech worse (PHONE 2026-11-22); ring fill swings ~15..40+ of 64
+ONLINE_MAX = 100           # numbers in one phone's Online now list at most (the lowest)
+ONLINE_DELAY = 1.0         # s: Online now changes this close together go out as one list ('o')
+NICK_MAX = 16              # characters of a nickname
+# the S75 Medium font's code points, the nickname's character set: MEDIUM_CPS of the web emulator's
+# site/ui-s75/fontcps.js (numbers and (first, last) ranges)
+NICK_CPS = [(32, 126), (160, 383), (416, 417), (431, 432), (768, 796), (798, 799), (801, 802), (805, 808),
+            (810, 816), (819, 825), (827, 836), (838, 839), (841, 846), (864, 866), (902, 974), (1024, 1119),
+            (1425, 1524), 1548, 1563, 1567, (1632, 1642), (2305, 2416), (3585, 3675), (7840, 7929), 8211, 8226, 8230,
+            8252, 8265, (8352, 8367), 8482, 8592, 8594, (8596, 8601), 8629, 8986, 9198, 9200, 9203, 9205, 9208, 9650,
+            9654, 9658, 9660, 9664, 9668, (9686, 9687), (9728, 9729), (9742, 9746), (9748, 9749), (9785, 9786), 9788,
+            (9800, 9811), 9824, 9827, (9829, 9830), 9832, 9834, 9851, 9855, (9888, 9889), (9917, 9918), 9924, 9971,
+            9973, 9986, (9992, 9996), 9999, (10003, 10006), 10024, 10071, 10084, 10160, (10548, 10549), 12336, 12953,
+            (58368, 58427), (58429, 58479), (58545, 58547), (58942, 58961), (58963, 59001), (59007, 59045),
+            (59086, 59223), (59648, 59679), (59681, 59711), 59722, (59728, 59729), (59732, 59735), (59745, 59746),
+            (59776, 59900), (62338, 62447), (62496, 62565), (62593, 62636), (64342, 64345), (64358, 64365),
+            (64378, 64381), (64392, 64397), (64402, 64405), (64414, 64415), (65152, 65276), 127377, (127379, 127383),
+            (127538, 127541), 127744, 127754, 127761, (127763, 127765), 127769, 127793, (127799, 127800),
+            (127808, 127809), 127820, 127822, 127826, 127828, 127833, 127836, 127838, 127856, (127860, 127864),
+            127866, (127872, 127874), 127876, 127904, (127908, 127909), 127918, (127925, 127926), 127934,
+            (127936, 127939), 127968, (127970, 127971), (127973, 127976), (127978, 127979), 128012, 128031, 128036,
+            128039, 128049, 128052, (128054, 128055), 128064, 128066, 128074, 128077, 128081, 128083,
+            (128085, 128086), (128091, 128092), (128095, 128096), 128099, 128132, (128139, 128141), (128147, 128149),
+            (128160, 128161), (128163, 128164), (128167, 128168), 128176, 128180, 128187, 128191, 128206, 128214,
+            (128221, 128224), (128228, 128229), 128233, (128241, 128242), 128247, 128250, 128264, (128269, 128270),
+            (128273, 128274), (128276, 128277), 128295, 128507, (128643, 128644), 128652, 128663, 128665, 128674,
+            128677, (128681, 128682), (128684, 128685), 128690, 128699]
+NICK_SET = frozenset(c for x in NICK_CPS for c in (range(x[0], x[1] + 1) if isinstance(x, tuple) else (x,)))
 # GSM 05.03 table 2 (libosmocore gsm610_bitorder): d-bit k = codec frame bit GSM610_BITORDER[k]
 GSM610_BITORDER = [0, 47, 103, 159, 215, 1, 6, 12, 2, 7, 13, 17, 36, 92, 148, 204, 48, 104, 160, 216, 8, 22, 26, 37, 93, 149, 205, 38, 94, 150, 206, 39, 95, 151, 207, 40, 96, 152, 208, 49, 105, 161, 217, 3, 18, 30, 41, 97, 153, 209, 23, 27, 43, 99, 155, 211, 42, 98, 154, 210, 45, 101, 157, 213, 4, 9, 14, 33, 19, 24, 31, 44, 100, 156, 212, 50, 106, 162, 218, 53, 56, 59, 62, 65, 68, 71, 74, 77, 80, 83, 86, 89, 109, 112, 115, 118, 121, 124, 127, 130, 133, 136, 139, 142, 145, 165, 168, 171, 174, 177, 180, 183, 186, 189, 192, 195, 198, 201, 221, 224, 227, 230, 233, 236, 239, 242, 245, 248, 251, 254, 257, 46, 102, 158, 214, 51, 107, 163, 219, 54, 57, 60, 63, 66, 69, 72, 75, 78, 81, 84, 87, 90, 110, 113, 116, 119, 122, 125, 128, 131, 134, 137, 140, 143, 146, 166, 169, 172, 175, 178, 181, 184, 187, 190, 193, 196, 199, 202, 222, 225, 228, 231, 234, 237, 240, 243, 246, 249, 252, 255, 258, 5, 10, 15, 28, 32, 34, 35, 16, 20, 21, 25, 52, 108, 164, 220, 55, 58, 61, 64, 67, 70, 73, 76, 79, 82, 85, 88, 91, 111, 114, 117, 120, 123, 126, 129, 132, 135, 138, 141, 144, 147, 167, 170, 173, 176, 179, 182, 185, 188, 191, 194, 197, 200, 203, 223, 226, 229, 232, 235, 238, 241, 244, 247, 250, 253, 256, 259, 11, 29]
 
@@ -745,6 +781,37 @@ class Router:
         self.later = []           # (time, fn): call-backs of number 100
         self.bill = {}            # caller -> time its call was answered (None: not yet): minutes charged at the end
         self.fwd = {}             # TCP phone -> [frames, time of the oldest]: the other phone's speech, batched
+        self.watchers = []        # links that sent 'O' (with or without a hello yet): they get Online now ('o')
+        self.online_at = None     # when the changed Online now lists go out
+
+    def online_changed(self):
+        if self.online_at is None:
+            self.online_at = time.time() + ONLINE_DELAY
+
+    def presence(self, p, show, nick):
+        """a link's 'O': whether the others see its number, and its nickname (already cleaned)"""
+        new = p not in self.watchers
+        if new:
+            self.watchers.append(p)
+            p.online_sent = None
+        if (show, nick) != (p.show, p.nick):
+            log('presence', p.number or p.name, 'shown' if show else 'hidden', *([repr(nick.decode())] if nick else []))
+            p.show, p.nick = show, nick
+        elif not new:
+            return
+        self.online_changed()
+
+    def send_online(self):
+        """each watcher's Online now, if it changed: the others that show their number, and how many others"""
+        shown = sorted((q for q in self.phones if getattr(q, 'show', False) and q.number),
+                       key=lambda q: (len(q.number), q.number))
+        for w in self.watchers:
+            frames = online_frames(sum(1 for q in self.phones if q is not w),
+                                   [(q.number, q.nick) for q in shown if q is not w][:ONLINE_MAX])
+            if frames != w.online_sent:
+                w.online_sent = frames
+                for f in frames:
+                    w.send('o', f)
 
     def add(self, p):
         if p not in self.phones:
@@ -762,6 +829,7 @@ class Router:
             # same IMSI tail (emulators share one flash image = one IMEI): next free number
             p.number = ('%0*d' % (NUMBER_DIGITS, (int(p.number) + 1) % 10 ** NUMBER_DIGITS))
         log('phone', p.name, 'number', p.number)
+        self.online_changed()
 
     def move_call(self, q, p):
         """the phone's link reconnected (bt-pan stalls while it rings): its call goes on, on the new link p.
@@ -788,6 +856,9 @@ class Router:
             log('phone gone', p.name)
             if isinstance(p, TcpPhone) and p.imsi:
                 numbers().seen(p.imsi)
+            self.online_changed()
+        if p in self.watchers:
+            self.watchers.remove(p)
         q = self.peer.pop(p, None)
         self.timers = [t for t in self.timers if t[1] is not p]
         self.end_media(p)
@@ -1015,6 +1086,9 @@ class Router:
         wallet().flush()
         numbers().flush()
         now = time.time()
+        if self.online_at is not None and now >= self.online_at:
+            self.online_at = None
+            self.send_online()
         for t in [t for t in self.later if t[0] <= now]:
             self.later.remove(t)
             t[1]()
@@ -1334,6 +1408,26 @@ def number_of(imsi):
     return imsi[-NUMBER_DIGITS:] if imsi else None
 
 
+def clean_nick(b):
+    """an 'O' frame's nickname as the others see it (UTF-8): the font's characters only, at most NICK_MAX"""
+    s = ''.join(c for c in b.decode('utf-8', 'ignore') if ord(c) in NICK_SET)
+    return s.strip()[:NICK_MAX].rstrip().encode()
+
+
+def online_frames(others, entries):
+    """'o' payloads: [part][parts][others u16 BE] + as many [len][number][len][nick] entries as fit in each"""
+    parts, cur = [], b''
+    for num, nick in entries:
+        e = bytes([len(num)]) + num.encode() + bytes([len(nick)]) + nick
+        if len(cur) + len(e) > 255 - 4:
+            parts.append(cur)
+            cur = b''
+        cur += e
+    parts.append(cur)
+    head = min(others, 0xFFFF).to_bytes(2, 'big')
+    return [bytes([i, len(parts)]) + head + x for i, x in enumerate(parts)]
+
+
 # ---------------- TCP mode (smsbridge elfs) ----------------
 
 _RATE_LOG = {}
@@ -1389,6 +1483,9 @@ class TcpPhone:
         self.moved = time.time()  # the last time the socket took bytes, or the queue was empty
         self.kill = None          # why it has to go (main loop drops it)
         self.sp_dropped = 0
+        self.show = False         # 'O': its number in the others' Online now, with this nickname (UTF-8)
+        self.nick = b''
+        self.online_sent = None   # the 'o' payloads it was last sent
 
     def same_imsi_replaces(self, new):
         """a phone that reconnects (rebooted, bt-pan re-linked) shows up with its IMSI before the old TCP
@@ -1512,6 +1609,8 @@ class TcpPhone:
                 self.r.call(self, p[0], p[1], p[2:].decode('latin1'))
             elif typ == 'Q':
                 self.send('q', ussd_answer(self, p))
+            elif typ == 'O' and p:
+                self.r.presence(self, bool(p[0] & 1), clean_nick(p[1:]))
 
 
 # ---------------- WebSocket mode (the web emulator's pages, behind nginx) ----------------
