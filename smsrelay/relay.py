@@ -27,6 +27,8 @@ chime) + beep, records 6 s of what you say, plays it back, again until you hang 
 relay, whatever it dials. Number 301 (--music-number) and console calls play --play <any audio file ffmpeg reads>
 (default a built-in melody). Downlink = 'V' frames (GSM-FR, 50/s) into the phone's cell; uplink = 'U' frames (the
 phone's microphone, from its DSP encoder): echo bot, the other phone of the call, and, with --record, calls/<number>-<time>.wav.
+Keys pressed in a call between two phones (CC START / STOP DTMF) reach the other phone as the key's tone, as a
+network plays it: it replaces the presser's speech until STOP DTMF (at least 100 ms, at most 3 s).
 
 Console (stdin), calls from the PC itself:
   call <phone> [from]    ring <phone> (its number) with caller id <from> (default 555); answer it -> the sound plays
@@ -84,6 +86,11 @@ TALK = []                 # menu key 1: the --play file, else VOICE
 JUNK = []                 # --junk: [t0, frames sent]
 PROMPT = []               # the echo bot's prompt (espeak-ng / --prompt / tones)
 BEEP = []                 # start-of-recording beep
+DTMF = {}                 # key -> its tone (GSM-FR frames, DTMF_SECS): what the other phone hears while it is held
+DTMF_SECS = 3             # a key held longer goes quiet after this
+DTMF_MIN = 5              # frames: a tone lasts at least 100 ms, however short the press
+DTMF_FREQ = {k: (lo, hi) for row, lo in zip(('123A', '456B', '789C', '*0#D'), (697, 770, 852, 941))
+             for k, hi in zip(row, (1209, 1336, 1477, 1633))}
 REC_FRAMES = 6 * 50       # the echo bot records 6 s
 RECORD = [False]          # --record: save every call's phone speech as calls/*.wav (off by default)
 REC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'calls')
@@ -234,6 +241,30 @@ def load_prompt(path):
         tone_wav(b, [(0, .3), (1000, .4), (0, .1)])
         BEEP[:] = load_sound(b)
     return frames
+
+
+def load_dtmf():
+    """the 16 keys' tones (ITU-T Q.23 pairs), encoded in one ffmpeg run; {} if ffmpeg cannot"""
+    import math, tempfile, wave
+    sr, n = 8000, 8000 * DTMF_SECS
+    pcm = bytearray()
+    for lo, hi in DTMF_FREQ.values():
+        for i in range(n):
+            env = min(1, i / 80, (n - i) / 80)
+            x = 7000 * env * (math.sin(2 * math.pi * lo * i / sr) + math.sin(2 * math.pi * hi * i / sr))
+            pcm += struct.pack('<h', int(x))
+    with tempfile.TemporaryDirectory() as t:
+        path = os.path.join(t, 'dtmf.wav')
+        with wave.open(path, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(bytes(pcm))
+        frames = load_sound(path)
+    per = 50 * DTMF_SECS
+    if len(frames) < per * len(DTMF_FREQ):
+        return {}
+    return {k: frames[i * per:(i + 1) * per] for i, k in enumerate(DTMF_FREQ)}
 
 
 def load_sound(path):
@@ -962,6 +993,8 @@ class Router:
         q = self.peer.get(p)
         if p in self.echo:
             self.echo[p].feed(f)
+        elif q is not None and getattr(self.players.get(q), 'dtmf', False):
+            pass                               # the key's tone goes to the other phone instead of the speech
         elif q is not None and q is not p and isinstance(q, TcpPhone):
             # phone -> phone voice to a TCP phone: in batches of SP_BATCH like the PC's sound (pump), not one
             # TCP write per 20 ms frame (50 a second over bt-pan stalled the phone's link: speech seconds late,
@@ -987,11 +1020,15 @@ class Router:
             self.play(p)
 
     def dtmf(self, p, key):
-        """the phone p pressed key during a call (CC START DTMF): acts in calls the PC answered"""
+        """the phone p pressed key during a call (CC START DTMF): acts in calls the PC answered; between two
+        phones the other one hears the key's tone, as a network plays it, until STOP DTMF"""
         q = self.peer.get(p)
         log('call %s: key %s' % (p.number, key))
         if q is not p and not isinstance(q, ConsolePeer):
-            return                                 # phone <-> phone: only logged
+            if q is not None and DTMF.get(key):
+                self.play(q, DTMF[key], loop=False)
+                self.players[q].dtmf = True
+            return
         if key == '1':
             self.stop_sound(p); self.echo.pop(p, None)
             self.play(p, TALK or None)
@@ -1007,6 +1044,12 @@ class Router:
             log('menu %s: hang up' % p.number)
             self.end(p, 16)
             p.cc(CC_DISC, 16)
+
+    def dtmf_stop(self, p):
+        """CC STOP DTMF from phone p: the other phone's tone ends, after DTMF_MIN frames at least"""
+        pl = self.players.get(self.peer.get(p))
+        if pl is not None and getattr(pl, 'dtmf', False):
+            pl.frames = pl.frames[:max(pl.sent, DTMF_MIN)]
 
     def end_media(self, p):
         t0 = self.bill.pop(p, None)
@@ -1312,6 +1355,8 @@ def log_trace(p, t):
     log('cell %s: %s' % (p.number, trace_text(t)))
     if t[0:1] == b'U' and len(t) >= 5 and t[1] & 15 == 3 and t[2] & 0x3F == 0x35 and t[3] == 0x2C and ROUTER:
         ROUTER[0].dtmf(p, chr(t[4]))              # CC START DTMF, keypad facility IE
+    if t[0:1] == b'U' and len(t) >= 3 and t[1] & 15 == 3 and t[2] & 0x3F == 0x31 and ROUTER:
+        ROUTER[0].dtmf_stop(p)                    # CC STOP DTMF
     if t[0:1] == b'L' and len(t) >= 13 and p in DLCHK:
         DLCHK[p].report(p.number, struct.unpack_from('<H', t, 11)[0])
 
@@ -2186,6 +2231,7 @@ if __name__ == '__main__':
         SOUND[:] = LEAD + SOUND
     MELODY[:] = SOUND if not a.play else load_sound(None)
     TALK[:] = SOUND if a.play else VOICE
+    DTMF.update(load_dtmf())
     RECORD[0] = a.record
     WALLET[:] = [Wallet(a.balances)]
     NUMBERS[:] = [Numbers(a.numbers)]
