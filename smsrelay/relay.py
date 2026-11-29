@@ -28,7 +28,7 @@ relay, whatever it dials. Number 301 (--music-number) and console calls play --p
 (default a built-in melody). Downlink = 'V' frames (GSM-FR, 50/s) into the phone's cell; uplink = 'U' frames (the
 phone's microphone, from its DSP encoder): echo bot, the other phone of the call, and, with --record, calls/<number>-<time>.wav.
 Keys pressed in a call between two phones (CC START / STOP DTMF) reach the other phone as the key's tone, as a
-network plays it: it replaces the presser's speech until STOP DTMF (at least 100 ms, at most 3 s).
+network plays it: frame for frame in place of the presser's speech until STOP DTMF (at least 100 ms, at most 3 s).
 
 Console (stdin), calls from the PC itself:
   call <phone> [from]    ring <phone> (its number) with caller id <from> (default 555); answer it -> the sound plays
@@ -812,6 +812,7 @@ class Router:
         self.later = []           # (time, fn): call-backs of number 100
         self.bill = {}            # caller -> time its call was answered (None: not yet): minutes charged at the end
         self.fwd = {}             # TCP phone -> [frames, time of the oldest]: the other phone's speech, batched
+        self.tones = {}           # phone -> [frames, next, held]: a key's tone in place of the other phone's speech
         self.watchers = []        # links that sent 'O' (with or without a hello yet): they get Online now ('o')
         self.online_at = None     # when the changed Online now lists go out
 
@@ -991,10 +992,9 @@ class Router:
                 self.recs[p] = Recorder(p)
             self.recs[p].add(f)
         q = self.peer.get(p)
+        d = self.tone_frame(q) if q is not None else None
         if p in self.echo:
             self.echo[p].feed(f)
-        elif q is not None and getattr(self.players.get(q), 'dtmf', False):
-            pass                               # the key's tone goes to the other phone instead of the speech
         elif q is not None and q is not p and isinstance(q, TcpPhone):
             # phone -> phone voice to a TCP phone: in batches of SP_BATCH like the PC's sound (pump), not one
             # TCP write per 20 ms frame (50 a second over bt-pan stalled the phone's link: speech seconds late,
@@ -1003,11 +1003,11 @@ class Router:
             b = self.fwd.setdefault(q, [[], time.time()])
             if not b[0]:
                 b[1] = time.time()
-            b[0].append(rtp_to_dbits(f))
+            b[0].append(d or rtp_to_dbits(f))
             if len(b[0]) > FWD_MAX:
                 del b[0][:len(b[0]) - FWD_MAX]
         elif q is not None and q is not p and hasattr(q, 'speech'):
-            q.speech([rtp_to_dbits(f)])        # phone -> phone voice (gdb phones)
+            q.speech([d or rtp_to_dbits(f)])  # phone -> phone voice (gdb phones)
 
     def menu(self, p):
         """voice menu (400 / console 'call'): the prompt, then what the caller's keys (DTMF) choose"""
@@ -1026,8 +1026,8 @@ class Router:
         log('call %s: key %s' % (p.number, key))
         if q is not p and not isinstance(q, ConsolePeer):
             if q is not None and DTMF.get(key):
-                self.play(q, DTMF[key], loop=False)
-                self.players[q].dtmf = True
+                self.tones[q] = [DTMF[key], 0, True]
+                log('call %s: key %s, its tone to %s' % (p.number, key, q.number))
             return
         if key == '1':
             self.stop_sound(p); self.echo.pop(p, None)
@@ -1047,9 +1047,24 @@ class Router:
 
     def dtmf_stop(self, p):
         """CC STOP DTMF from phone p: the other phone's tone ends, after DTMF_MIN frames at least"""
-        pl = self.players.get(self.peer.get(p))
-        if pl is not None and getattr(pl, 'dtmf', False):
-            pl.frames = pl.frames[:max(pl.sent, DTMF_MIN)]
+        q = self.peer.get(p)
+        t = self.tones.get(q)
+        if t:
+            t[2] = False
+            if t[1] >= DTMF_MIN:
+                del self.tones[q]
+
+    def tone_frame(self, q):
+        """the frame of a key's tone that replaces the next speech frame going to q, if a key is held: frame for
+        frame, so the other phone gets its usual 50 a second and the tone lasts as long as the press"""
+        t = self.tones.get(q)
+        if not t:
+            return None
+        d = t[0][t[1]]
+        t[1] += 1
+        if t[1] >= len(t[0]) or (not t[2] and t[1] >= DTMF_MIN):
+            del self.tones[q]
+        return d
 
     def end_media(self, p):
         t0 = self.bill.pop(p, None)
@@ -1063,6 +1078,7 @@ class Router:
         self.echo.pop(p, None)
         self.answer.pop(p, None)
         self.fwd.pop(p, None)
+        self.tones.pop(p, None)
         r = self.recs.pop(p, None)
         if r:
             r.close()
@@ -2232,6 +2248,7 @@ if __name__ == '__main__':
     MELODY[:] = SOUND if not a.play else load_sound(None)
     TALK[:] = SOUND if a.play else VOICE
     DTMF.update(load_dtmf())
+    log('dtmf: %d key tones' % len(DTMF) if DTMF else 'dtmf: no key tones (ffmpeg failed): keys in calls stay silent')
     RECORD[0] = a.record
     WALLET[:] = [Wallet(a.balances)]
     NUMBERS[:] = [Numbers(a.numbers)]

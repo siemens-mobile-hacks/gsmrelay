@@ -3,8 +3,7 @@
 
     python3 smsrelay/test_dtmf.py [-v]
 """
-import math, os, struct, subprocess, sys, tempfile, time, unittest
-from unittest import mock
+import math, os, struct, subprocess, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import relay  # noqa: E402
@@ -58,46 +57,47 @@ class Router(unittest.TestCase):
         self.r = relay.Router()
         self.a, self.b = Phone('1001'), Phone('1002')
         self.r.peer[self.a], self.r.peer[self.b] = self.b, self.a
-        self.speech = b'\xd0' + bytes(32)            # an uplink frame (libgsm format)
+        self.speech = b'\xd0' + bytes(32)           # an uplink frame (libgsm format)
+        self.said = relay.rtp_to_dbits(self.speech)
 
-    def test_tone_replaces_speech_until_stop(self):
-        self.r.uplink(self.a, self.speech)
-        self.assertEqual(len(self.b.got), 1)         # speech goes through before the key
-        self.b.got.clear()
+    def talk(self, n):
+        for _ in range(n):
+            self.r.uplink(self.a, self.speech)
+
+    def test_tone_replaces_speech_frame_for_frame_until_stop(self):
+        self.talk(1)
         self.r.dtmf(self.a, '5')
-        self.r.pump()
-        tone = relay.DTMF['5']
-        self.assertTrue(self.b.got and self.b.got == tone[:len(self.b.got)])
-        n = len(self.b.got)
-        self.r.uplink(self.a, self.speech)           # held: the speech is dropped, the tone goes on
-        self.assertEqual(len(self.b.got), n)
-        self.assertEqual(self.a.got, [])             # the presser hears no tone from the network
+        self.talk(12)                                # held for 240 ms
         self.r.dtmf_stop(self.a)
-        self.r.pump()
-        self.assertNotIn(self.b, self.r.players)     # stopped: the tone ends with what was already sent
-        self.r.uplink(self.a, self.speech)
-        self.assertEqual(len(self.b.got), n + 1)     # and the speech is back
+        self.talk(3)
+        tone = relay.DTMF['5']
+        self.assertEqual(self.b.got, [self.said] + tone[:12] + [self.said] * 3)
+        self.assertEqual(self.a.got, [])             # the presser hears no tone from the network
 
     def test_short_press_lasts_the_minimum(self):
         self.r.dtmf(self.a, '1')
-        self.r.dtmf_stop(self.a)                     # before anything was sent
-        self.r.pump()
-        self.assertEqual(self.b.got, relay.DTMF['1'][:relay.DTMF_MIN])
+        self.talk(1)
+        self.r.dtmf_stop(self.a)                     # before the minimum
+        self.talk(relay.DTMF_MIN + 2)
+        tone = relay.DTMF['1']
+        self.assertEqual(self.b.got, tone[:relay.DTMF_MIN] + [self.said] * 3)
 
     def test_held_key_stops_after_its_length(self):
-        now = [time.time()]
-        with mock.patch.object(relay.time, 'time', lambda: now[0]):
-            self.r.dtmf(self.a, '#')
-            for _ in range(10 * (relay.DTMF_SECS + 1)):   # held past its length, the relay pumping every 100 ms
-                self.r.pump()
-                now[0] += 0.1
-        self.assertNotIn(self.b, self.r.players)
-        self.assertEqual(self.b.got, relay.DTMF['#'])
+        self.r.dtmf(self.a, '#')
+        n = len(relay.DTMF['#'])
+        self.talk(n + 5)
+        self.assertEqual(self.b.got, relay.DTMF['#'] + [self.said] * 5)
+
+    def test_call_end_drops_the_tone(self):
+        self.r.dtmf(self.a, '2')
+        self.r.end_media(self.b)
+        self.talk(1)
+        self.assertEqual(self.b.got, [self.said])
 
     def test_calls_the_pc_answered_keep_the_menu(self):
         self.r.peer[self.a] = self.a                 # alone, answered here: keys drive the menu, no tone
         self.r.dtmf(self.a, '9')
-        self.assertFalse(getattr(self.r.players.get(self.a), 'dtmf', False))
+        self.assertNotIn(self.a, self.r.tones)
 
 
 if __name__ == '__main__':
